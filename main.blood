@@ -1,0 +1,33 @@
+namespace hemostat
+
+pub fn main() needs { std.sys.Host } fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let c = demo_contract()
+        let log: Vec<str> = []
+        let receipts: Vec<str> = []
+        let first = execute(c, demo_config(0), mut log, mut receipts)
+        std.sys.write_text("hemostat-log.txt", serialize_log(log))?
+        let restored = parse_log(std.sys.Fs.read_text("hemostat-log.txt")?)
+        let second = execute(c, demo_resume_config(restored, -1), mut restored, mut receipts)
+        std.sys.write_text("hemostat-log.txt", serialize_log(restored))?
+        let head = signed_record(head_payload(restored))
+        let out = "hemostat demo\nfirst=$first\nresume=$second\ncompleted=${completed_count(restored)}\nprovider-effects=${receipts.len()}\nchain-valid=${verify_chain(restored)}\nhead-receipt-valid=${verify_head_receipt(restored, [head])}\nreplay-digest=${replay_digest(restored)}\n"
+        std.sys.Stdio.write_out(out)?
+        std.sys.Stdio.write_out(graph_mermaid(c))?
+        std.sys.write_text("hemostat-graph.svg", graph_svg(c))?
+
+        let w = workflow_demo()
+        let wlog: Vec<str> = []
+        let wreceipts: Vec<str> = []
+        let wfirst = run_workflow(w, workflow_demo_config(), workflow_demo_wcfg("write-record"), mut wlog, mut wreceipts)
+        std.sys.write_text("circulation-log.txt", serialize_log(wlog))?
+        let wrestored = parse_log(std.sys.Fs.read_text("circulation-log.txt")?)
+        let wsecond = run_workflow(w, workflow_demo_resume_config(wrestored), workflow_demo_wcfg(""), mut wrestored, mut wreceipts)
+        std.sys.write_text("circulation-log.txt", serialize_log(wrestored))?
+        std.sys.write_text("circulation-graph.svg", workflow_graph_svg(w))?
+        let wout = "circulation demo\nfirst=$wfirst\nresume=$wsecond\nprovider-effects=${wreceipts.len()}\n${workflow_receipt(w, wrestored)}\n"
+        std.sys.Stdio.write_out(wout)?
+        std.sys.Stdio.write_out(workflow_graph_mermaid(w))?
+        std.sys.Stdio.write_out("wrote hemostat-graph.svg hemostat-log.txt circulation-graph.svg circulation-log.txt\n")?
+    }
+}

@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="230">
+<rect width="760" height="230" fill="#160b12"/>
+<text x="24" y="32" fill="#f3e8ee" font-family="monospace" font-size="16">Hemostat lease-abstraction tenant=acme pack=cre-operations@1.0.0</text>
+<rect x="24" y="56" width="712" height="44" rx="8" fill="#24101b" stroke="#e11d48"/>
+<text x="40" y="84" fill="#f3e8ee" font-family="monospace" font-size="14">extract  tool=document.extract  blast=read  approval=none  input=sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</text>
+<rect x="24" y="126" width="712" height="44" rx="8" fill="#24101b" stroke="#e11d48"/>
+<text x="40" y="154" fill="#f3e8ee" font-family="monospace" font-size="14">write-record  tool=records.write  blast=write  approval=human  input=sha256-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb</text>
+</svg>

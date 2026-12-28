@@ -1,0 +1,949 @@
+namespace hemostat
+
+// Circulation: script-driven workflow builder/runner module for Hemostat.
+// Declarative bounded DSL only. No expressions, dynamic tools, ambient
+// filesystem/network/clock access, or script-supplied trust records.
+// Compiled semantics are hashed into contract_id, so grants/approvals bind
+// branches, retries, triggers, connectors, parallel groups and budgets.
+
+pub struct Workflow {
+    name: str
+    contract: Contract
+    edges: Vec<str>
+    retries: Vec<str>
+    triggers: Vec<str>
+    connectors: Vec<str>
+    parallels: Vec<str>
+    budget_effects: u64
+    budget_blast: u64
+    error: str
+}
+
+pub struct WorkflowConfig {
+    outcomes: Vec<str>
+    trigger_kind: str
+    trigger_name: str
+    trigger_id: str
+    last_fired: u64
+    crash_after_step: str
+}
+
+pub fn wf_valid_num(text: str) -> bool {
+    if text == "" || text.len() > 9 { return false }
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < 48 || b > 57 { return false }
+        i += 1
+    }
+    true
+}
+
+pub fn wf_join(xs: Vec<str>, sep: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < xs.len() {
+        if i > 0 { out.push(sep) }
+        out.push(xs[i].clone())
+        i += 1
+    }
+    out
+}
+
+pub fn wf_step_index(c: Contract, id: str) -> i64 {
+    let i: u64 = 0
+    while i < c.steps.len() {
+        if c.steps[i].id == id { return i.to_i64() }
+        i += 1
+    }
+    -1
+}
+
+pub fn wf_retry_max(w: Workflow, step_id: str) -> u64 {
+    let i: u64 = 0
+    while i < w.retries.len() {
+        let p = w.retries[i].clone().split("|")
+        if p.len() == 3 && p[0] == step_id { return parse_u64(p[1]) }
+        i += 1
+    }
+    0
+}
+
+pub fn wf_retry_backoff(w: Workflow, step_id: str) -> u64 {
+    let i: u64 = 0
+    while i < w.retries.len() {
+        let p = w.retries[i].clone().split("|")
+        if p.len() == 3 && p[0] == step_id { return parse_u64(p[2]) }
+        i += 1
+    }
+    0
+}
+
+pub fn wf_failures_before_success(cfg: WorkflowConfig, step_id: str) -> u64 {
+    let i: u64 = 0
+    while i < cfg.outcomes.len() {
+        let p = cfg.outcomes[i].clone().split("|")
+        if p.len() == 2 && p[0] == step_id { return parse_u64(p[1]) }
+        i += 1
+    }
+    0
+}
+
+pub fn wf_semantic_hash(w: Workflow) -> u64 {
+    let canon = "circulation-v1;"
+    canon.push(lp(w.name))
+    canon.push(lp(w.contract.tenant))
+    canon.push(lp(w.contract.pack))
+    canon.push(lp(w.contract.version))
+    let lists = [w.contract.tools.clone(), w.contract.forbidden.clone(), w.contract.inputs.clone(), w.edges.clone(), w.retries.clone(), w.triggers.clone(), w.connectors.clone(), w.parallels.clone()]
+    let l: u64 = 0
+    while l < lists.len() {
+        canon.push("list:${lists[l].len()};")
+        let i: u64 = 0
+        while i < lists[l].len() {
+            canon.push(lp(lists[l][i].clone()))
+            i += 1
+        }
+        l += 1
+    }
+    let s: u64 = 0
+    while s < w.contract.steps.len() {
+        let step = w.contract.steps[s]
+        canon.push(lp(step.id))
+        canon.push(lp(step.tool))
+        canon.push(lp(step.blast))
+        canon.push(lp(step.approval))
+        s += 1
+    }
+    canon.push("budget:${w.budget_effects}|${w.budget_blast};")
+    digest(canon)
+}
+
+pub fn parse_workflow(text: str) -> Workflow {
+    let w = Workflow {
+        name: ""
+        contract: Contract { tenant: "", pack: "", version: "", contract_id: "", tools: [], forbidden: [], inputs: [], steps: [], error: "" }
+        edges: []
+        retries: []
+        triggers: []
+        connectors: []
+        parallels: []
+        budget_effects: 0
+        budget_blast: 0
+        error: ""
+    }
+    if text.len() > 65536 { w.error = "workflow-too-large" }
+    let lines = text.lines()
+    if lines.len() > 1024 { w.error = "workflow-too-large" }
+    let seen_budget = false
+    let i: u64 = 0
+    while i < lines.len() {
+        if lines[i].len() > 512 { w.error = "workflow-line-too-large" }
+        let line = lines[i].trim()
+        if line == "" || line.starts_with("#") {
+            i += 1
+            continue
+        }
+        if line.starts_with("name=") {
+            if w.name != "" { w.error = "duplicate-field" }
+            w.name = line[5..line.len()].clone()
+        } else if line.starts_with("tenant=") {
+            if w.contract.tenant != "" { w.error = "duplicate-field" }
+            w.contract.tenant = line[7..line.len()].clone()
+        } else if line.starts_with("pack=") {
+            if w.contract.pack != "" { w.error = "duplicate-field" }
+            w.contract.pack = line[5..line.len()].clone()
+        } else if line.starts_with("version=") {
+            if w.contract.version != "" { w.error = "duplicate-field" }
+            w.contract.version = line[8..line.len()].clone()
+        } else if line.starts_with("budget=") {
+            if seen_budget { w.error = "duplicate-field" }
+            seen_budget = true
+            let p = line[7..line.len()].clone().split("|")
+            if p.len() != 2 || !wf_valid_num(p[0]) || !wf_valid_num(p[1]) {
+                w.error = "malformed-budget"
+            } else {
+                w.budget_effects = parse_u64(p[0])
+                w.budget_blast = parse_u64(p[1])
+            }
+        } else if line.starts_with("tool=") {
+            w.contract.tools.push(line[5..line.len()].clone())
+        } else if line.starts_with("forbidden=") {
+            w.contract.forbidden.push(line[10..line.len()].clone())
+        } else if line.starts_with("connector=") {
+            w.connectors.push(line[10..line.len()].clone())
+        } else if line.starts_with("trigger=") {
+            w.triggers.push(line[8..line.len()].clone())
+        } else if line.starts_with("input=") {
+            let p = line[6..line.len()].clone().split("|")
+            if p.len() != 2 {
+                w.error = "malformed-input"
+            } else if input_for(w.contract, p[0]) != "" {
+                w.error = "duplicate-input"
+            } else {
+                w.contract.inputs.push(line[6..line.len()].clone())
+            }
+        } else if line.starts_with("step=") {
+            let p = line[5..line.len()].clone().split("|")
+            if p.len() != 4 {
+                w.error = "malformed-step"
+            } else {
+                w.contract.steps.push(Step { id: p[0].clone(), tool: p[1].clone(), blast: p[2].clone(), approval: p[3].clone() })
+            }
+        } else if line.starts_with("retry=") {
+            w.retries.push(line[6..line.len()].clone())
+        } else if line.starts_with("parallel=") {
+            w.parallels.push(line[9..line.len()].clone())
+        } else if line.starts_with("edge=") {
+            w.edges.push(line[5..line.len()].clone())
+        } else {
+            w.error = "unknown-workflow-line"
+        }
+        i += 1
+    }
+    if !seen_budget { w.error = "budget-required" }
+    w.contract.contract_id = "circulation-${wf_semantic_hash(w)}"
+    w
+}
+
+pub fn wf_topo_order(w: Workflow) -> Vec<str> {
+    let order: Vec<str> = []
+    let progress = true
+    while progress && order.len() < w.contract.steps.len() {
+        progress = false
+        let i: u64 = 0
+        while i < w.contract.steps.len() {
+            let id = w.contract.steps[i].id.clone()
+            if contains(order, id) {
+                i += 1
+                continue
+            }
+            let ready = true
+            let e: u64 = 0
+            while e < w.edges.len() {
+                let p = w.edges[e].clone().split("|")
+                if p.len() == 3 && p[1] == id && p[0] != "start" && !contains(order, p[0]) {
+                    ready = false
+                }
+                e += 1
+            }
+            if ready {
+                order.push(id)
+                progress = true
+            }
+            i += 1
+        }
+    }
+    order
+}
+
+pub fn wf_reachable(w: Workflow, from: str, to: str) -> bool {
+    let stack: Vec<str> = [from.clone()]
+    let seen: Vec<str> = []
+    let qi: u64 = 0
+    while qi < stack.len() {
+        let cur = stack[qi].clone()
+        qi += 1
+        if cur == to { return true }
+        if contains(seen, cur) { continue }
+        seen.push(cur.clone())
+        let e: u64 = 0
+        while e < w.edges.len() {
+            let p = w.edges[e].clone().split("|")
+            if p.len() == 3 && p[0] == cur && !contains(seen, p[1]) {
+                stack.push(p[1].clone())
+            }
+            e += 1
+        }
+    }
+    false
+}
+
+pub fn wf_parallel_group_of(w: Workflow, step_id: str) -> str {
+    let i: u64 = 0
+    while i < w.parallels.len() {
+        let p = w.parallels[i].clone().split("|")
+        if p.len() == 2 {
+            let members = p[1].clone().split(",")
+            if contains(members, step_id) { return p[0].clone() }
+        }
+        i += 1
+    }
+    ""
+}
+
+pub fn validate_workflow(w: Workflow, registry: Vec<str>) -> str {
+    if w.error != "" { return w.error.clone() }
+    if !valid_id(w.name) { return "workflow-name-invalid" }
+    let verdict = verify(w.contract, registry)
+    if verdict != "" { return verdict }
+    if w.budget_effects == 0 || w.budget_effects > 256 || w.budget_blast > 1024 { return "budget-invalid" }
+    if w.contract.steps.len() > w.budget_effects { return "budget-effects-exceeded" }
+    let blast_total: u64 = 0
+    let attempts_total: u64 = 0
+    let s: u64 = 0
+    while s < w.contract.steps.len() {
+        blast_total += blast_rank(w.contract.steps[s].blast).to_u64()
+        attempts_total += wf_retry_max(w, w.contract.steps[s].id) + 1
+        s += 1
+    }
+    if blast_total > w.budget_blast { return "budget-blast-exceeded" }
+    if attempts_total > 64 { return "budget-attempts-exceeded" }
+    if w.triggers.len() == 0 || w.triggers.len() > 16 { return "trigger-required" }
+    if has_duplicates(w.triggers) || has_duplicates(w.edges) || has_duplicates(w.retries) || has_duplicates(w.connectors) || has_duplicates(w.parallels) {
+        return "duplicate-workflow-declaration"
+    }
+    let t: u64 = 0
+    while t < w.triggers.len() {
+        let p = w.triggers[t].clone().split("|")
+        if p.len() != 3 || !valid_id(p[1]) { return "trigger-invalid" }
+        if p[0] == "manual" || p[0] == "webhook" {
+            if p[2] != "dedupe" { return "trigger-policy-invalid" }
+        } else if p[0] == "schedule" {
+            if p[2] != "skip-missed" && p[2] != "dedupe" { return "trigger-policy-invalid" }
+            if !p[1].starts_with("daily-") && !p[1].starts_with("interval-") { return "schedule-invalid" }
+        } else {
+            return "trigger-invalid"
+        }
+        t += 1
+    }
+    let connector_tools: Vec<str> = []
+    let c: u64 = 0
+    while c < w.connectors.len() {
+        let p = w.connectors[c].clone().split("|")
+        if p.len() != 2 || !valid_id(p[0]) { return "connector-invalid" }
+        if p[1] != "fake" { return "connector-not-fake" }
+        if contains(connector_tools, p[0]) { return "duplicate-connector" }
+        connector_tools.push(p[0].clone())
+        c += 1
+    }
+    let cs: u64 = 0
+    while cs < w.contract.steps.len() {
+        if !contains(connector_tools, w.contract.steps[cs].tool) { return "connector-missing" }
+        cs += 1
+    }
+    let retry_steps: Vec<str> = []
+    let r: u64 = 0
+    while r < w.retries.len() {
+        let p = w.retries[r].clone().split("|")
+        if p.len() != 3 || wf_step_index(w.contract, p[0]) < 0 { return "retry-invalid" }
+        if !wf_valid_num(p[1]) || !wf_valid_num(p[2]) || parse_u64(p[1]) > 5 || parse_u64(p[2]) > 3600 { return "retry-invalid" }
+        if contains(retry_steps, p[0]) { return "duplicate-retry" }
+        retry_steps.push(p[0].clone())
+        r += 1
+    }
+    let grouped: Vec<str> = []
+    let group_ids: Vec<str> = []
+    let g: u64 = 0
+    while g < w.parallels.len() {
+        let p = w.parallels[g].clone().split("|")
+        if p.len() != 2 || !valid_id(p[0]) || contains(group_ids, p[0]) { return "parallel-invalid" }
+        group_ids.push(p[0].clone())
+        let members = p[1].clone().split(",")
+        if members.len() < 2 || members.len() > 16 || has_duplicates(members) { return "parallel-invalid" }
+        let m: u64 = 0
+        while m < members.len() {
+            if wf_step_index(w.contract, members[m]) < 0 || contains(grouped, members[m]) { return "parallel-invalid" }
+            grouped.push(members[m].clone())
+            let n: u64 = 0
+            while n < members.len() {
+                if m != n && wf_reachable(w, members[m], members[n]) { return "parallel-dependency" }
+                n += 1
+            }
+            m += 1
+        }
+        g += 1
+    }
+    if w.edges.len() == 0 || w.edges.len() > 512 { return "edges-required" }
+    let start_out: u64 = 0
+    let done_in: u64 = 0
+    let e: u64 = 0
+    while e < w.edges.len() {
+        let p = w.edges[e].clone().split("|")
+        if p.len() != 3 { return "edge-invalid" }
+        if p[0] == p[1] || p[1] == "start" || p[0] == "done" { return "edge-invalid" }
+        if p[0] != "start" && wf_step_index(w.contract, p[0]) < 0 { return "edge-endpoint-unknown" }
+        if p[1] != "done" && wf_step_index(w.contract, p[1]) < 0 { return "edge-endpoint-unknown" }
+        if p[2] != "always" && p[2] != "success" && p[2] != "failure" { return "edge-condition-invalid" }
+        if p[0] == "start" { start_out += 1 }
+        if p[1] == "done" { done_in += 1 }
+        e += 1
+    }
+    if start_out == 0 || done_in == 0 { return "edge-terminal-missing" }
+    let sources: Vec<str> = ["start"]
+    let si: u64 = 0
+    while si < w.contract.steps.len() {
+        sources.push(w.contract.steps[si].id.clone())
+        si += 1
+    }
+    let so: u64 = 0
+    while so < sources.len() {
+        let always: u64 = 0
+        let success: u64 = 0
+        let failure: u64 = 0
+        let success_targets: Vec<str> = []
+        let always_targets: Vec<str> = []
+        let ee: u64 = 0
+        while ee < w.edges.len() {
+            let p = w.edges[ee].clone().split("|")
+            if p[0] == sources[so] {
+                if p[2] == "always" { always += 1; always_targets.push(p[1].clone()) }
+                if p[2] == "success" { success += 1; success_targets.push(p[1].clone()) }
+                if p[2] == "failure" { failure += 1 }
+            }
+            ee += 1
+        }
+        if always > 0 && (success > 0 || failure > 0) { return "branch-ambiguous" }
+        if failure > 1 { return "branch-ambiguous" }
+        let fanout = success_targets
+        if always_targets.len() > fanout.len() { fanout = always_targets }
+        if fanout.len() > 1 {
+            let group = wf_parallel_group_of(w, fanout[0])
+            if group == "" { return "fanout-not-parallel" }
+            let f: u64 = 0
+            while f < fanout.len() {
+                if wf_parallel_group_of(w, fanout[f]) != group { return "fanout-not-parallel" }
+                f += 1
+            }
+        }
+        so += 1
+    }
+    if wf_topo_order(w).len() != w.contract.steps.len() { return "workflow-cycle" }
+    let u: u64 = 0
+    while u < w.contract.steps.len() {
+        let id = w.contract.steps[u].id.clone()
+        if !wf_reachable(w, "start", id) { return "step-unreachable" }
+        if !wf_reachable(w, id, "done") { return "step-no-terminal-path" }
+        u += 1
+    }
+    ""
+}
+
+pub fn wf_trigger_declared(w: Workflow, cfg: WorkflowConfig) -> bool {
+    let i: u64 = 0
+    while i < w.triggers.len() {
+        let p = w.triggers[i].clone().split("|")
+        if p.len() == 3 && p[0] == cfg.trigger_kind && p[1] == cfg.trigger_name { return true }
+        i += 1
+    }
+    false
+}
+
+pub fn wf_schedule_due(name: str, last_fired: u64, now: u64) -> bool {
+    if name.starts_with("interval-") {
+        let raw = name[9..name.len()].clone()
+        if !wf_valid_num(raw) { return false }
+        let interval = parse_u64(raw)
+        if interval == 0 || interval > 604800 { return false }
+        return now >= last_fired + interval
+    }
+    if name.starts_with("daily-") && name.len() == 10 {
+        let hh = name[6..8].clone()
+        let mm = name[8..10].clone()
+        if !wf_valid_num(hh) || !wf_valid_num(mm) { return false }
+        let hour = parse_u64(hh)
+        let minute = parse_u64(mm)
+        if hour > 23 || minute > 59 { return false }
+        let due_today = (now / 86400) * 86400 + hour * 3600 + minute * 60
+        return now >= due_today && last_fired < due_today
+    }
+    false
+}
+
+pub fn wf_run_payload(w: Workflow, cfg: RunConfig, wcfg: WorkflowConfig) -> str {
+    "${wf_semantic_hash(w)}~${w.contract.tenant}~${w.contract.pack}~${w.contract.version}~${cfg.run_id}~${registry_hash(cfg.registry)}~${cfg.provider}~${cfg.environment}~${cfg.provider_account}~${wcfg.trigger_kind}~${wcfg.trigger_name}~${wcfg.trigger_id}"
+}
+
+pub fn wf_log_valid(w: Workflow, cfg: RunConfig, wcfg: WorkflowConfig, log: Vec<str>) -> bool {
+    if log.len() == 0 { return true }
+    if !entry_is(log, 0, "run", wf_run_payload(w, cfg, wcfg)) { return false }
+    if log.len() < 2 || !entry_is(log, 1, "trigger", "${wcfg.trigger_kind}~${wcfg.trigger_name}~${wcfg.trigger_id}") { return false }
+    let seen: Vec<str> = []
+    let i: u64 = 2
+    while i < log.len() {
+        let p = log[i].clone().split("|")
+        if p.len() != 5 { return false }
+        let kind = p[2].clone()
+        let payload = p[3].clone()
+        if kind == "complete" {
+            if i + 1 != log.len() { return false }
+            let f = payload.split("~")
+            if f.len() != 4 || !wf_valid_num(f[0]) || !wf_valid_num(f[1]) || !wf_valid_num(f[2]) || !wf_valid_num(f[3]) { return false }
+        } else if kind == "approval" || kind == "intent" || kind == "attempt-failed" || kind == "effect" || kind == "commit" || kind == "step-failed" || kind == "step-skipped" || kind == "branch" || kind == "parallel-start" || kind == "parallel-join" {
+            let unique = "$kind~$payload"
+            if kind != "intent" && contains(seen, unique) { return false }
+            seen.push(unique)
+            let f = payload.split("~")
+            if kind == "branch" {
+                if f.len() != 4 { return false }
+                let edge = "${f[0]}|${f[1]}|${f[2]}"
+                if !contains(w.edges, edge) { return false }
+                if f[3] != "completed" && f[3] != "failed" && f[3] != "skipped" && f[3] != "start" { return false }
+            } else if kind == "parallel-start" {
+                if f.len() != 2 { return false }
+                let found = false
+                let g: u64 = 0
+                while g < w.parallels.len() {
+                    let gp = w.parallels[g].clone().split("|")
+                    if gp[0] == f[0] && gp[1] == f[1] { found = true }
+                    g += 1
+                }
+                if !found { return false }
+            } else if kind == "parallel-join" {
+                if f.len() != 3 || wf_parallel_group_of(w, "none") != "" { return false }
+                let found = false
+                let g: u64 = 0
+                while g < w.parallels.len() {
+                    let gp = w.parallels[g].clone().split("|")
+                    if gp[0] == f[0] { found = true }
+                    g += 1
+                }
+                if !found || !wf_valid_num(f[1]) || !wf_valid_num(f[2]) { return false }
+            } else if kind == "approval" {
+                if f.len() != 7 || wf_step_index(w.contract, f[1]) < 0 { return false }
+            } else {
+                if f.len() < 2 || wf_step_index(w.contract, f[0]) < 0 { return false }
+                let step = w.contract.steps[wf_step_index(w.contract, f[0]).to_u64()]
+                if kind == "step-skipped" {
+                    if f.len() != 2 || f[1] != "no-active-edge" { return false }
+                } else {
+                    if f[1] != idempotency_key(w.contract, step, cfg) { return false }
+                    if f.len() < 3 || f[2] != input_for(w.contract, step.id) { return false }
+                }
+                if kind == "effect" && (f.len() != 4 || !valid_id(f[3])) { return false }
+                if kind == "intent" && (f.len() != 4 || !wf_valid_num(f[3])) { return false }
+                if kind == "attempt-failed" && (f.len() != 5 || !wf_valid_num(f[3]) || !wf_valid_num(f[4])) { return false }
+                if kind == "commit" && f.len() != 3 { return false }
+                if kind == "step-failed" && (f.len() != 4 || !wf_valid_num(f[3])) { return false }
+            }
+        } else {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn wf_state(log: Vec<str>, step_id: str) -> str {
+    let i: u64 = 0
+    while i < log.len() {
+        let p = log[i].clone().split("|")
+        if p.len() == 5 {
+            let f = p[3].clone().split("~")
+            if f.len() > 0 && f[0] == step_id {
+                if p[2] == "commit" { return "completed" }
+                if p[2] == "step-failed" { return "failed" }
+                if p[2] == "step-skipped" { return "skipped" }
+            }
+        }
+        i += 1
+    }
+    "pending"
+}
+
+pub fn wf_failed_attempts(log: Vec<str>, step_id: str) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < log.len() {
+        let p = log[i].clone().split("|")
+        if p.len() == 5 && p[2] == "attempt-failed" {
+            let f = p[3].clone().split("~")
+            if f.len() == 5 && f[0] == step_id { n += 1 }
+        }
+        i += 1
+    }
+    n
+}
+
+pub fn wf_count_kind(log: Vec<str>, kind: str) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < log.len() {
+        let p = log[i].clone().split("|")
+        if p.len() == 5 && p[2] == kind { n += 1 }
+        i += 1
+    }
+    n
+}
+
+pub fn wf_ensure_branch_logs(w: Workflow, mut log: Vec<str>, source: str, outcome: str) {
+    let e: u64 = 0
+    while e < w.edges.len() {
+        let p = w.edges[e].clone().split("|")
+        if p[0] == source {
+            let payload = "${p[0]}~${p[1]}~${p[2]}~$outcome"
+            if !log_has(log, "branch", payload) {
+                append_log(mut log, "branch", payload)
+            }
+        }
+        e += 1
+    }
+}
+
+pub fn wf_ensure_parallel_logs(w: Workflow, mut log: Vec<str>, step_id: str, starting: bool) {
+    let group = wf_parallel_group_of(w, step_id)
+    if group == "" { return }
+    let g: u64 = 0
+    while g < w.parallels.len() {
+        let p = w.parallels[g].clone().split("|")
+        if p[0] == group {
+            if starting {
+                let payload = "${p[0]}~${p[1]}"
+                if !log_has(log, "parallel-start", payload) {
+                    append_log(mut log, "parallel-start", payload)
+                }
+            } else {
+                let members = p[1].clone().split(",")
+                let resolved: u64 = 0
+                let failed: u64 = 0
+                let m: u64 = 0
+                while m < members.len() {
+                    let state = wf_state(log, members[m])
+                    if state != "pending" { resolved += 1 }
+                    if state == "failed" { failed += 1 }
+                    m += 1
+                }
+                if resolved == members.len() {
+                    let payload = "${p[0]}~$resolved~$failed"
+                    if !log_has(log, "parallel-join", payload) {
+                        append_log(mut log, "parallel-join", payload)
+                    }
+                }
+            }
+        }
+        g += 1
+    }
+}
+
+pub fn run_workflow(w: Workflow, cfg: RunConfig, wcfg: WorkflowConfig, mut log: Vec<str>, mut receipts: Vec<str>) -> str {
+    let verdict = validate_workflow(w, cfg.registry)
+    if verdict != "" { return "rejected:$verdict" }
+    let grant_verdict = verify_grant(w.contract, cfg)
+    if grant_verdict != "" { return "rejected:$grant_verdict" }
+    if !valid_id(cfg.run_id) || !valid_id(cfg.provider) || !valid_id(cfg.environment) || !valid_id(cfg.provider_account) { return "rejected:run-identity-invalid" }
+    if !valid_id(wcfg.trigger_id) || !wf_trigger_declared(w, wcfg) { return "rejected:trigger-not-declared" }
+    if wcfg.trigger_kind == "schedule" && !wf_schedule_due(wcfg.trigger_name, wcfg.last_fired, cfg.now) { return "rejected:schedule-not-due" }
+    let b: u64 = 0
+    while b < w.contract.steps.len() {
+        if blast_rank(w.contract.steps[b].blast) > blast_rank(cfg.max_blast) { return "rejected:blast-above-grant-cap" }
+        b += 1
+    }
+    if !verify_chain(log) { return "rejected:log-chain-invalid" }
+    if log.len() > 0 && cfg.expected_head == "" { return "rejected:log-head-required" }
+    if cfg.expected_head != "" {
+        if !contains(cfg.trusted_records, cfg.expected_head) { return "rejected:log-head-unauthenticated" }
+        if !cfg.expected_head.starts_with("${head_payload(log)}|") { return "rejected:log-head-mismatch" }
+    }
+    if !wf_log_valid(w, cfg, wcfg, log) { return "rejected:log-grammar-invalid" }
+    seed_receipts_from_log(log, mut receipts)
+    // Approval preflight covers every branch before any effect.
+    let seen_nonces: Vec<str> = []
+    let p: u64 = 0
+    while p < w.contract.steps.len() {
+        let step = w.contract.steps[p]
+        if step.approval != "none" && wf_state(log, step.id) == "pending" {
+            let record = find_approval(w.contract, step, cfg)
+            if record.starts_with("rejected:") { return record }
+            let f = record.split("|")
+            let key = idempotency_key(w.contract, step, cfg)
+            let effect_prefix = "${step.id}~$key~${input_for(w.contract, step.id)}~"
+            if parse_u64(f[12]) <= cfg.now && !log_has_prefix(log, "effect", effect_prefix) { return "rejected:approval-expired" }
+            if nonce_consumed_for_other(log, f[13], step.id) { return "rejected:approval-nonce-replayed" }
+            if contains(seen_nonces, f[13]) && !approval_logged(log, f[13], step.id) { return "rejected:approval-nonce-replayed" }
+            seen_nonces.push(f[13].clone())
+        }
+        p += 1
+    }
+    if log.len() == 0 {
+        append_log(mut log, "run", wf_run_payload(w, cfg, wcfg))
+        append_log(mut log, "trigger", "${wcfg.trigger_kind}~${wcfg.trigger_name}~${wcfg.trigger_id}")
+        wf_ensure_branch_logs(w, mut log, "start", "start")
+    }
+    let order = wf_topo_order(w)
+    let oi: u64 = 0
+    while oi < order.len() {
+        let step_id = order[oi].clone()
+        let step = w.contract.steps[wf_step_index(w.contract, step_id).to_u64()]
+        let state = wf_state(log, step_id)
+        if state != "pending" {
+            wf_ensure_branch_logs(w, mut log, step_id, state)
+            wf_ensure_parallel_logs(w, mut log, step_id, false)
+            oi += 1
+            continue
+        }
+        let incoming: u64 = 0
+        let active: u64 = 0
+        let parallel_success_total: u64 = 0
+        let parallel_success_done: u64 = 0
+        let e: u64 = 0
+        while e < w.edges.len() {
+            let ep = w.edges[e].clone().split("|")
+            if ep[1] == step_id {
+                incoming += 1
+                if ep[0] == "start" {
+                    if ep[2] == "always" || ep[2] == "success" { active += 1 }
+                } else {
+                    let source_state = wf_state(log, ep[0])
+                    if ep[2] == "always" && (source_state == "completed" || source_state == "failed") { active += 1 }
+                    if ep[2] == "failure" && source_state == "failed" { active += 1 }
+                    if ep[2] == "success" {
+                        if wf_parallel_group_of(w, ep[0]) != "" {
+                            parallel_success_total += 1
+                            if source_state == "completed" { parallel_success_done += 1 }
+                        } else if source_state == "completed" {
+                            active += 1
+                        }
+                    }
+                }
+            }
+            e += 1
+        }
+        if parallel_success_total > 0 && parallel_success_done == parallel_success_total { active += 1 }
+        if incoming == 0 || active == 0 {
+            append_log(mut log, "step-skipped", "$step_id~no-active-edge")
+            wf_ensure_branch_logs(w, mut log, step_id, "skipped")
+            wf_ensure_parallel_logs(w, mut log, step_id, false)
+            oi += 1
+            continue
+        }
+        wf_ensure_parallel_logs(w, mut log, step_id, true)
+        if step.approval != "none" {
+            let record = find_approval(w.contract, step, cfg)
+            let f = record.split("|")
+            let payload = "${f[13]}~$step_id~${input_for(w.contract, step_id)}~${f[14]}~${f[15]}~${registry_hash(cfg.registry)}~${cfg.run_id}"
+            if !log_has(log, "approval", payload) {
+                append_log(mut log, "approval", payload)
+            }
+        }
+        let key = idempotency_key(w.contract, step, cfg)
+        let state_payload = "$step_id~$key~${input_for(w.contract, step_id)}"
+        let effect_prefix = "$state_payload~"
+        if log_has_prefix(log, "effect", effect_prefix) {
+            append_log(mut log, "commit", state_payload)
+            wf_ensure_branch_logs(w, mut log, step_id, "completed")
+            wf_ensure_parallel_logs(w, mut log, step_id, false)
+            oi += 1
+            continue
+        }
+        let max_attempts = wf_retry_max(w, step_id) + 1
+        let attempt = wf_failed_attempts(log, step_id) + 1
+        let resolved = false
+        while attempt <= max_attempts && !resolved {
+            let intent_payload = "$state_payload~$attempt"
+            if !log_has(log, "intent", intent_payload) {
+                append_log(mut log, "intent", intent_payload)
+            }
+            if attempt <= wf_failures_before_success(wcfg, step_id) {
+                append_log(mut log, "attempt-failed", "$state_payload~$attempt~${wf_retry_backoff(w, step_id)}")
+                if attempt == max_attempts {
+                    append_log(mut log, "step-failed", "$state_payload~$attempt")
+                    resolved = true
+                }
+                attempt += 1
+                continue
+            }
+            let receipt = fake_connector_call(mut receipts, key)
+            append_log(mut log, "effect", "$state_payload~$receipt")
+            if wcfg.crash_after_step == step_id {
+                return "crashed-after-effect"
+            }
+            append_log(mut log, "commit", state_payload)
+            resolved = true
+        }
+        wf_ensure_branch_logs(w, mut log, step_id, wf_state(log, step_id))
+        wf_ensure_parallel_logs(w, mut log, step_id, false)
+        oi += 1
+    }
+    let completed = wf_count_kind(log, "commit")
+    let failed = wf_count_kind(log, "step-failed")
+    let skipped = wf_count_kind(log, "step-skipped")
+    let effects = wf_count_kind(log, "effect")
+    let terminal = "$completed~$failed~$skipped~$effects"
+    if !log_has(log, "complete", terminal) {
+        append_log(mut log, "complete", terminal)
+    }
+    if failed > 0 { return "complete-with-failures" }
+    "complete"
+}
+
+pub fn workflow_receipt(w: Workflow, log: Vec<str>) -> str {
+    let head = signed_record(head_payload(log))
+    "workflow=${w.name} hash=${wf_semantic_hash(w)} completed=${wf_count_kind(log, "commit")} failed=${wf_count_kind(log, "step-failed")} skipped=${wf_count_kind(log, "step-skipped")} effects=${wf_count_kind(log, "effect")} retries=${wf_count_kind(log, "attempt-failed")} branches=${wf_count_kind(log, "branch")} chain-valid=${verify_chain(log)} head-valid=${verify_head_receipt(log, [head])} replay-digest=${replay_digest(log)}"
+}
+
+pub fn workflow_graph_mermaid(w: Workflow) -> str {
+    let out = "flowchart TD\n"
+    out.push("  nstart([\"${xml_escape(w.name)} hash=${wf_semantic_hash(w)} tenant=${xml_escape(w.contract.tenant)} pack=${xml_escape(w.contract.pack)}@${xml_escape(w.contract.version)}\"])\n")
+    let t: u64 = 0
+    while t < w.triggers.len() {
+        out.push("  trigger$t([\"trigger ${xml_escape(w.triggers[t])}\"]) --> nstart\n")
+        t += 1
+    }
+    let order = wf_topo_order(w)
+    let i: u64 = 0
+    while i < order.len() {
+        let step = w.contract.steps[wf_step_index(w.contract, order[i]).to_u64()]
+        out.push("  n${wf_step_index(w.contract, step.id)}[\"${xml_escape(step.id)} tool=${xml_escape(step.tool)} blast=${xml_escape(step.blast)} approval=${xml_escape(step.approval)} retry=${wf_retry_max(w, step.id)} parallel=${xml_escape(wf_parallel_group_of(w, step.id))} input=${xml_escape(input_for(w.contract, step.id))}\"]\n")
+        i += 1
+    }
+    out.push("  ndone([complete])\n")
+    let e: u64 = 0
+    while e < w.edges.len() {
+        let p = w.edges[e].clone().split("|")
+        let from = "n${wf_step_index(w.contract, p[0])}"
+        let to = "n${wf_step_index(w.contract, p[1])}"
+        if p[0] == "start" { from = "nstart" }
+        if p[1] == "done" { to = "ndone" }
+        out.push("  $from -->|${xml_escape(p[2])}| $to\n")
+        e += 1
+    }
+    out
+}
+
+pub fn workflow_graph_svg(w: Workflow) -> str {
+    let order = wf_topo_order(w)
+    let height = 110 + order.len() * 58 + w.edges.len() * 22
+    let out = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"900\" height=\"$height\">\n"
+    out.push("<rect width=\"900\" height=\"$height\" fill=\"#160b12\"/>\n")
+    out.push("<text x=\"24\" y=\"32\" fill=\"#f3e8ee\" font-family=\"monospace\" font-size=\"16\">Circulation ${xml_escape(w.name)} hash=${wf_semantic_hash(w)}</text>\n")
+    out.push("<text x=\"24\" y=\"54\" fill=\"#f3e8ee\" font-family=\"monospace\" font-size=\"12\">triggers=${xml_escape(wf_join(w.triggers, " "))} budget-effects=${w.budget_effects} budget-blast=${w.budget_blast}</text>\n")
+    let i: u64 = 0
+    while i < order.len() {
+        let step = w.contract.steps[wf_step_index(w.contract, order[i]).to_u64()]
+        let y = 72 + i * 58
+        out.push("<rect x=\"24\" y=\"$y\" width=\"852\" height=\"42\" rx=\"8\" fill=\"#24101b\" stroke=\"#e11d48\"/>\n")
+        out.push("<text x=\"40\" y=\"${y + 26}\" fill=\"#f3e8ee\" font-family=\"monospace\" font-size=\"13\">${xml_escape(step.id)} tool=${xml_escape(step.tool)} blast=${xml_escape(step.blast)} approval=${xml_escape(step.approval)} retry=${wf_retry_max(w, step.id)} parallel=${xml_escape(wf_parallel_group_of(w, step.id))}</text>\n")
+        i += 1
+    }
+    let ey = 84 + order.len() * 58
+    let e: u64 = 0
+    while e < w.edges.len() {
+        out.push("<text x=\"24\" y=\"${ey + e * 22}\" fill=\"#f3e8ee\" font-family=\"monospace\" font-size=\"12\">edge ${xml_escape(w.edges[e])}</text>\n")
+        e += 1
+    }
+    out.push("</svg>\n")
+    out
+}
+
+pub fn workflow_demo() -> Workflow {
+    parse_workflow("name=lease-intake\ntenant=acme\npack=cre-operations\nversion=1.0.0\nbudget=8|8\ntool=document.extract\ntool=document.classify\ntool=records.write\ntool=email.send\nforbidden=payments.send\nconnector=document.extract|fake\nconnector=document.classify|fake\nconnector=records.write|fake\nconnector=email.send|fake\ntrigger=webhook|lease-created|dedupe\ntrigger=schedule|daily-0900|skip-missed\ntrigger=manual|operator|dedupe\ninput=extract|sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\ninput=classify|sha256-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\ninput=write-record|sha256-cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\ninput=notify|sha256-dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\nstep=extract|document.extract|read|none\nstep=classify|document.classify|read|none\nstep=write-record|records.write|write|human\nstep=notify|email.send|external-send|human\nretry=extract|2|5\nparallel=checks|extract,classify\nedge=start|extract|always\nedge=start|classify|always\nedge=extract|write-record|success\nedge=classify|write-record|success\nedge=extract|notify|failure\nedge=classify|notify|failure\nedge=write-record|done|success\nedge=notify|done|always\n")
+}
+
+pub fn workflow_demo_registry() -> Vec<str> {
+    ["document.extract|read|none", "document.classify|read|none", "records.write|write|human", "email.send|external-send|human", "payments.send|money|owner"]
+}
+
+pub fn workflow_demo_config() -> RunConfig {
+    let w = workflow_demo()
+    let grant = grant_record(w.contract, "wf-run-1", "external-send", 2000000000, "wf-grant-nonce", "gateway-key-1")
+    let write_approval = approval_record(w.contract, w.contract.steps[2], "wf-run-1", workflow_demo_registry(), 2000000000, "wf-approval-write", "adam", "gateway-key-1")
+    let notify_approval = approval_record(w.contract, w.contract.steps[3], "wf-run-1", workflow_demo_registry(), 2000000000, "wf-approval-notify", "adam", "gateway-key-1")
+    RunConfig {
+        run_id: "wf-run-1"
+        provider: "fake-provider"
+        environment: "test"
+        provider_account: "acme-main"
+        max_blast: "external-send"
+        approver_ranks: ["adam|owner"]
+        trusted_keys: ["gateway-key-1"]
+        now: 1000000000
+        grants: [grant.clone()]
+        registry: workflow_demo_registry()
+        approvals: [write_approval.clone(), notify_approval.clone()]
+        trusted_records: [grant, write_approval, notify_approval]
+        expected_head: ""
+        crash_after_effect: -1
+    }
+}
+
+pub fn workflow_demo_wcfg(crash_after_step: str) -> WorkflowConfig {
+    WorkflowConfig {
+        outcomes: ["extract|1"]
+        trigger_kind: "webhook"
+        trigger_name: "lease-created"
+        trigger_id: "evt-1"
+        last_fired: 0
+        crash_after_step: crash_after_step.clone()
+    }
+}
+
+pub fn workflow_demo_resume_config(log: Vec<str>) -> RunConfig {
+    let cfg = workflow_demo_config()
+    let head = signed_record(head_payload(log))
+    cfg.expected_head = head.clone()
+    cfg.trusted_records.push(head)
+    cfg
+}
+
+test "circulation compiles parallel branch retry workflow" {
+    let w = workflow_demo()
+    assert validate_workflow(w, workflow_demo_registry()) == ""
+    assert wf_topo_order(w).len() == 4
+    assert wf_schedule_due("daily-0900", 0, 120000)
+    assert !wf_schedule_due("daily-0900", 120000, 120100)
+    assert wf_schedule_due("interval-3600", 100, 3700)
+}
+
+test "circulation crash resume retry parallel no duplicate effects" {
+    let w = workflow_demo()
+    let log: Vec<str> = []
+    let receipts: Vec<str> = []
+    assert run_workflow(w, workflow_demo_config(), workflow_demo_wcfg("write-record"), mut log, mut receipts) == "crashed-after-effect"
+    assert wf_count_kind(log, "attempt-failed") == 1
+    assert wf_count_kind(log, "parallel-start") == 1
+    assert receipts.len() == 3
+    let restored = parse_log(serialize_log(log))
+    assert run_workflow(w, workflow_demo_resume_config(restored), workflow_demo_wcfg(""), mut restored, mut receipts) == "complete"
+    assert receipts.len() == 3
+    assert wf_state(restored, "notify") == "skipped"
+    assert wf_count_kind(restored, "parallel-join") == 1
+    assert verify_chain(restored)
+    assert workflow_receipt(w, restored).contains("completed=3")
+}
+
+test "circulation failure branch runs notify and skips write" {
+    let w = workflow_demo()
+    let wcfg = workflow_demo_wcfg("")
+    wcfg.outcomes = ["extract|9"]
+    let log: Vec<str> = []
+    let receipts: Vec<str> = []
+    assert run_workflow(w, workflow_demo_config(), wcfg, mut log, mut receipts) == "complete-with-failures"
+    assert wf_state(log, "extract") == "failed"
+    assert wf_state(log, "write-record") == "skipped"
+    assert wf_state(log, "notify") == "completed"
+    assert receipts.len() == 2
+}
+
+test "circulation rejects cycle unknown connector budget and trigger" {
+    let cycle = parse_workflow("name=x\ntenant=acme\npack=p\nversion=1\nbudget=4|4\ntool=document.extract\nconnector=document.extract|fake\ntrigger=manual|operator|dedupe\ninput=a|sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\ninput=b|sha256-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\nstep=a|document.extract|read|none\nstep=b|document.extract|read|none\nedge=start|a|always\nedge=a|b|success\nedge=b|a|success\nedge=b|done|failure\n")
+    assert validate_workflow(cycle, workflow_demo_registry()) == "workflow-cycle"
+    let real_connector = parse_workflow("name=x\ntenant=acme\npack=p\nversion=1\nbudget=4|4\ntool=document.extract\nconnector=document.extract|real\ntrigger=manual|operator|dedupe\ninput=a|sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nstep=a|document.extract|read|none\nedge=start|a|always\nedge=a|done|success\n")
+    assert validate_workflow(real_connector, workflow_demo_registry()) == "connector-not-fake"
+    let over_budget = workflow_demo()
+    over_budget.budget_blast = 1
+    assert validate_workflow(over_budget, workflow_demo_registry()) == "budget-blast-exceeded"
+    let w = workflow_demo()
+    let wcfg = workflow_demo_wcfg("")
+    wcfg.trigger_name = "unknown-event"
+    let log: Vec<str> = []
+    let receipts: Vec<str> = []
+    assert run_workflow(w, workflow_demo_config(), wcfg, mut log, mut receipts) == "rejected:trigger-not-declared"
+    assert receipts.len() == 0
+}
+
+test "circulation semantic mutation breaks grant binding" {
+    let mutated = parse_workflow("name=lease-intake\ntenant=acme\npack=cre-operations\nversion=1.0.0\nbudget=8|8\ntool=document.extract\ntool=document.classify\ntool=records.write\ntool=email.send\nforbidden=payments.send\nconnector=document.extract|fake\nconnector=document.classify|fake\nconnector=records.write|fake\nconnector=email.send|fake\ntrigger=webhook|lease-created|dedupe\ntrigger=schedule|daily-0900|skip-missed\ntrigger=manual|operator|dedupe\ninput=extract|sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\ninput=classify|sha256-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\ninput=write-record|sha256-cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\ninput=notify|sha256-dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\nstep=extract|document.extract|read|none\nstep=classify|document.classify|read|none\nstep=write-record|records.write|write|human\nstep=notify|email.send|external-send|human\nretry=extract|5|5\nparallel=checks|extract,classify\nedge=start|extract|always\nedge=start|classify|always\nedge=extract|write-record|success\nedge=classify|write-record|success\nedge=extract|notify|failure\nedge=classify|notify|failure\nedge=write-record|done|success\nedge=notify|done|always\n")
+    let log: Vec<str> = []
+    let receipts: Vec<str> = []
+    assert run_workflow(mutated, workflow_demo_config(), workflow_demo_wcfg(""), mut log, mut receipts) == "rejected:tenant-not-entitled"
+    assert receipts.len() == 0
+}
+
+test "circulation graph deterministic and shows branches" {
+    let w = workflow_demo()
+    assert workflow_graph_mermaid(w) == workflow_graph_mermaid(w)
+    assert workflow_graph_svg(w) == workflow_graph_svg(w)
+    assert workflow_graph_mermaid(w).contains("failure")
+    assert workflow_graph_mermaid(w).contains("parallel=checks")
+    assert workflow_graph_svg(w).contains("webhook|lease-created|dedupe")
+}

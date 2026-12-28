@@ -1,0 +1,923 @@
+namespace hemostat
+
+pub struct Step {
+    id: str
+    tool: str
+    blast: str
+    approval: str
+}
+
+pub struct Contract {
+    tenant: str
+    pack: str
+    version: str
+    contract_id: str
+    tools: Vec<str>
+    forbidden: Vec<str>
+    inputs: Vec<str>
+    steps: Vec<Step>
+    error: str
+}
+
+// Authenticator boundary: control-plane gateway verifies grant/approval/head
+// records with audited HMAC-SHA256 or Ed25519 outside Blood and passes only
+// exact verified records in trusted_records. Hemostat never holds keys and
+// makes no cryptographic claim for its polynomial integrity digest.
+// signed_record/tag_for below are deterministic TEST authenticator helpers.
+pub struct RunConfig {
+    run_id: str
+    provider: str
+    environment: str
+    provider_account: str
+    max_blast: str
+    approver_ranks: Vec<str>
+    trusted_keys: Vec<str>
+    now: u64
+    grants: Vec<str>
+    registry: Vec<str>
+    approvals: Vec<str>
+    trusted_records: Vec<str>
+    expected_head: str
+    crash_after_effect: i64
+}
+
+pub fn digest(text: str) -> u64 {
+    let h: u64 = 7
+    let i: u64 = 0
+    while i < text.len() {
+        h = (h * 31 + text.byte(i).to_u64()) % 1000000007
+        i += 1
+    }
+    h
+}
+
+pub fn contains(xs: Vec<str>, want: str) -> bool {
+    let i: u64 = 0
+    while i < xs.len() {
+        if xs[i] == want { return true }
+        i += 1
+    }
+    false
+}
+
+pub fn valid_id(text: str) -> bool {
+    if text == "" || text.len() > 128 || text == "." || text == ".." { return false }
+    if text.byte(0) == 46 || text.byte(0) == 45 { return false }
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        let ok = (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 45 || b == 95 || b == 46
+        if !ok { return false }
+        i += 1
+    }
+    true
+}
+
+pub fn valid_input_hash(text: str) -> bool {
+    if text.len() != 71 || !text.starts_with("sha256-") { return false }
+    let i: u64 = 7
+    while i < text.len() {
+        let b = text.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+        if !ok { return false }
+        i += 1
+    }
+    true
+}
+
+pub fn parse_u64(text: str) -> u64 {
+    if text == "" || text.len() > 18 { return 0 }
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < 48 || b > 57 { return 0 }
+        n = n * 10 + (b - 48).to_u64()
+        i += 1
+    }
+    n
+}
+
+pub fn blast_rank(blast: str) -> i64 {
+    if blast == "read" { return 0 }
+    if blast == "write" { return 1 }
+    if blast == "external-send" { return 2 }
+    if blast == "money" { return 3 }
+    if blast == "deletion" { return 4 }
+    -1
+}
+
+pub fn approval_rank(approval: str) -> i64 {
+    if approval == "none" { return 0 }
+    if approval == "human" { return 1 }
+    if approval == "reviewer" { return 2 }
+    if approval == "owner" { return 3 }
+    -1
+}
+
+pub fn registry_floor(registry: Vec<str>, tool: str) -> str {
+    let i: u64 = 0
+    while i < registry.len() {
+        let parts = registry[i].clone().split("|")
+        if parts.len() == 3 && parts[0] == tool { return registry[i].clone() }
+        i += 1
+    }
+    ""
+}
+
+pub fn input_for(c: Contract, step_id: str) -> str {
+    let i: u64 = 0
+    while i < c.inputs.len() {
+        let parts = c.inputs[i].clone().split("|")
+        if parts.len() == 2 && parts[0] == step_id { return parts[1].clone() }
+        i += 1
+    }
+    ""
+}
+
+pub fn registry_hash(registry: Vec<str>) -> u64 {
+    let canon = "registry:${registry.len()};"
+    let i: u64 = 0
+    while i < registry.len() {
+        canon.push(lp(registry[i].clone()))
+        i += 1
+    }
+    digest(canon)
+}
+
+pub fn valid_registry(registry: Vec<str>) -> bool {
+    let seen: Vec<str> = []
+    let i: u64 = 0
+    while i < registry.len() {
+        let p = registry[i].clone().split("|")
+        if p.len() != 3 || !valid_id(p[0]) || blast_rank(p[1]) < 0 || approval_rank(p[2]) < 0 { return false }
+        if contains(seen, p[0]) { return false }
+        seen.push(p[0].clone())
+        i += 1
+    }
+    true
+}
+
+pub fn has_duplicates(xs: Vec<str>) -> bool {
+    let seen: Vec<str> = []
+    let i: u64 = 0
+    while i < xs.len() {
+        if contains(seen, xs[i]) { return true }
+        seen.push(xs[i].clone())
+        i += 1
+    }
+    false
+}
+
+pub fn verify(c: Contract, registry: Vec<str>) -> str {
+    if c.error != "" { return c.error.clone() }
+    if !valid_id(c.tenant) || !valid_id(c.pack) || !valid_id(c.version) || !valid_id(c.contract_id) {
+        return "missing-identity"
+    }
+    if !valid_registry(registry) { return "registry-invalid" }
+    if has_duplicates(c.tools) || has_duplicates(c.forbidden) { return "duplicate-tool-declaration" }
+    if c.steps.len() == 0 || c.steps.len() > 256 { return "no-steps" }
+    if c.inputs.len() != c.steps.len() { return "input-count-mismatch" }
+    let seen: Vec<str> = []
+    let i: u64 = 0
+    while i < c.steps.len() {
+        let s = c.steps[i]
+        if !valid_id(s.id) || !valid_id(s.tool) { return "invalid-identifier" }
+        if s.id == "start" || s.id == "done" { return "reserved-step-id" }
+        if contains(seen, s.id) { return "duplicate-step" }
+        seen.push(s.id.clone())
+        if !valid_input_hash(input_for(c, s.id)) { return "input-hash-missing" }
+        if contains(c.forbidden, s.tool) { return "tool-not-allowed" }
+        if !contains(c.tools, s.tool) { return "tool-not-allowed" }
+        let floor = registry_floor(registry, s.tool)
+        if floor == "" { return "tool-not-registered" }
+        let parts = floor.split("|")
+        if blast_rank(s.blast) < 0 || approval_rank(s.approval) < 0 { return "unknown-blast-or-approval" }
+        if blast_rank(s.blast) < blast_rank(parts[1]) { return "blast-below-registry-floor" }
+        if approval_rank(s.approval) < approval_rank(parts[2]) { return "approval-below-registry-floor" }
+        if blast_rank(s.blast) >= 1 && approval_rank(s.approval) < 1 { return "approval-required" }
+        i += 1
+    }
+    ""
+}
+
+pub fn lp(text: str) -> str {
+    "${text.len()}:$text;"
+}
+
+pub fn contract_hash(c: Contract) -> u64 {
+    let canon = "contract-v2;"
+    canon.push(lp(c.tenant))
+    canon.push(lp(c.pack))
+    canon.push(lp(c.version))
+    canon.push(lp(c.contract_id))
+    canon.push("tools:${c.tools.len()};")
+    let t: u64 = 0
+    while t < c.tools.len() {
+        canon.push(lp(c.tools[t].clone()))
+        t += 1
+    }
+    canon.push("forbidden:${c.forbidden.len()};")
+    let f: u64 = 0
+    while f < c.forbidden.len() {
+        canon.push(lp(c.forbidden[f].clone()))
+        f += 1
+    }
+    canon.push("steps:${c.steps.len()};")
+    let i: u64 = 0
+    while i < c.steps.len() {
+        let s = c.steps[i]
+        canon.push(lp(s.id))
+        canon.push(lp(s.tool))
+        canon.push(lp(s.blast))
+        canon.push(lp(s.approval))
+        canon.push(lp(input_for(c, s.id)))
+        i += 1
+    }
+    digest(canon)
+}
+
+pub fn tag_for(payload: str) -> str {
+    "testtag-${digest(payload)}"
+}
+
+pub fn signed_record(payload: str) -> str {
+    "$payload|${tag_for(payload)}"
+}
+
+pub fn grant_payload(c: Contract, run_id: str, max_blast: str, expiry: u64, nonce: str, key_id: str) -> str {
+    "grant|${c.tenant}|${c.pack}|${c.version}|${c.contract_id}|${contract_hash(c)}|$run_id|$max_blast|$expiry|$nonce|$key_id"
+}
+
+pub fn grant_record(c: Contract, run_id: str, max_blast: str, expiry: u64, nonce: str, key_id: str) -> str {
+    signed_record(grant_payload(c, run_id, max_blast, expiry, nonce, key_id))
+}
+
+pub fn approval_payload(c: Contract, s: Step, run_id: str, registry: Vec<str>, expiry: u64, nonce: str, approver: str, key_id: str) -> str {
+    "approval|${contract_hash(c)}|${c.tenant}|${c.pack}|${c.version}|${s.id}|${s.tool}|${s.blast}|${s.approval}|${input_for(c, s.id)}|$run_id|${registry_hash(registry)}|$expiry|$nonce|$approver|$key_id"
+}
+
+pub fn approval_record(c: Contract, s: Step, run_id: str, registry: Vec<str>, expiry: u64, nonce: str, approver: str, key_id: str) -> str {
+    signed_record(approval_payload(c, s, run_id, registry, expiry, nonce, approver, key_id))
+}
+
+pub fn approver_rank(cfg: RunConfig, approver: str) -> i64 {
+    let i: u64 = 0
+    while i < cfg.approver_ranks.len() {
+        let p = cfg.approver_ranks[i].clone().split("|")
+        if p.len() == 2 && p[0] == approver { return approval_rank(p[1]) }
+        i += 1
+    }
+    -1
+}
+
+pub fn verify_grant(c: Contract, cfg: RunConfig) -> str {
+    let best_error = "tenant-not-entitled"
+    let i: u64 = 0
+    while i < cfg.grants.len() {
+        let record = cfg.grants[i].clone()
+        let p = record.split("|")
+        if p.len() == 12 && p[0] == "grant" && p[1] == c.tenant && p[2] == c.pack && p[3] == c.version && p[4] == c.contract_id && p[5] == "${contract_hash(c)}" && p[6] == cfg.run_id {
+            if !contains(cfg.trusted_records, record) {
+                best_error = "grant-unauthenticated"
+            } else if !valid_id(p[9]) || !contains(cfg.trusted_keys, p[10]) {
+                best_error = "grant-malformed"
+            } else if blast_rank(p[7]) < 0 || blast_rank(p[7]) != blast_rank(cfg.max_blast) {
+                best_error = "grant-blast-cap-mismatch"
+            } else if parse_u64(p[8]) <= cfg.now {
+                best_error = "grant-expired"
+            } else {
+                return ""
+            }
+        }
+        i += 1
+    }
+    best_error
+}
+
+pub fn find_approval(c: Contract, s: Step, cfg: RunConfig) -> str {
+    let best_error = "rejected:approval-missing"
+    let i: u64 = 0
+    while i < cfg.approvals.len() {
+        let record = cfg.approvals[i].clone()
+        let p = record.split("|")
+        if p.len() == 17 && p[0] == "approval" && p[5] == s.id {
+            if p[1] != "${contract_hash(c)}" || p[2] != c.tenant || p[3] != c.pack || p[4] != c.version || p[6] != s.tool || p[7] != s.blast || p[8] != s.approval || p[10] != cfg.run_id || p[11] != "${registry_hash(cfg.registry)}" {
+                best_error = "rejected:approval-binding-mismatch"
+            } else if p[9] != input_for(c, s.id) {
+                best_error = "rejected:approval-input-mismatch"
+            } else if !contains(cfg.trusted_records, record) {
+                best_error = "rejected:approval-unauthenticated"
+            } else if !valid_id(p[13]) || !valid_id(p[14]) || !contains(cfg.trusted_keys, p[15]) {
+                best_error = "rejected:approval-malformed"
+            } else if approver_rank(cfg, p[14]) < approval_rank(s.approval) {
+                best_error = "rejected:approver-not-authorized"
+            } else {
+                return record
+            }
+        }
+        i += 1
+    }
+    best_error
+}
+
+pub fn idempotency_key(c: Contract, s: Step, cfg: RunConfig) -> str {
+    "${c.tenant}-${cfg.provider}-${cfg.environment}-${cfg.provider_account}-${cfg.run_id}-${s.id}-${input_for(c, s.id)}"
+}
+
+// Authenticated append-only hash-chain log. Entry:
+// seq|prev-digest|kind|payload|entry-digest. Payload uses ~ separators.
+// Chain detects edit/reorder/delete. Head receipt is externally MAC/signed
+// by control-plane gateway; verify_head_receipt checks exact trusted record.
+pub fn append_log(mut log: Vec<str>, kind: str, payload: str) {
+    let seq = log.len()
+    let prev = "0"
+    if seq > 0 {
+        let parts = log[seq - 1].clone().split("|")
+        prev = parts[4].clone()
+    }
+    let body = "$seq|$prev|$kind|$payload"
+    log.push("$body|${digest(body)}")
+}
+
+pub fn verify_chain(log: Vec<str>) -> bool {
+    let prev = "0"
+    let i: u64 = 0
+    while i < log.len() {
+        let p = log[i].clone().split("|")
+        if p.len() != 5 { return false }
+        if p[0] != "$i" || p[1] != prev { return false }
+        let body = "${p[0]}|${p[1]}|${p[2]}|${p[3]}"
+        if p[4] != "${digest(body)}" { return false }
+        prev = p[4].clone()
+        i += 1
+    }
+    true
+}
+
+pub fn log_has(log: Vec<str>, kind: str, payload: str) -> bool {
+    let i: u64 = 0
+    while i < log.len() {
+        let p = log[i].clone().split("|")
+        if p.len() == 5 && p[2] == kind && p[3] == payload { return true }
+        i += 1
+    }
+    false
+}
+
+pub fn nonce_consumed_for_other(log: Vec<str>, nonce: str, step_id: str) -> bool {
+    let i: u64 = 0
+    while i < log.len() {
+        let p = log[i].clone().split("|")
+        if p.len() == 5 && p[2] == "approval" {
+            let f = p[3].clone().split("~")
+            if f.len() == 7 && f[0] == nonce && f[1] != step_id { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn approval_logged(log: Vec<str>, nonce: str, step_id: str) -> bool {
+    let i: u64 = 0
+    while i < log.len() {
+        let p = log[i].clone().split("|")
+        if p.len() == 5 && p[2] == "approval" {
+            let f = p[3].clone().split("~")
+            if f.len() == 7 && f[0] == nonce && f[1] == step_id { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn serialize_log(log: Vec<str>) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < log.len() {
+        out.push(log[i].clone())
+        out.push("\n")
+        i += 1
+    }
+    out
+}
+
+pub fn parse_log(text: str) -> Vec<str> {
+    let log: Vec<str> = []
+    let lines = text.lines()
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].trim()
+        if line != "" { log.push(line.clone()) }
+        i += 1
+    }
+    log
+}
+
+pub fn head_payload(log: Vec<str>) -> str {
+    if log.len() == 0 { return "head|0|0" }
+    let p = log[log.len() - 1].clone().split("|")
+    if p.len() != 5 { return "head|${log.len()}|invalid" }
+    "head|${log.len()}|${p[4]}"
+}
+
+pub fn verify_head_receipt(log: Vec<str>, trusted_records: Vec<str>) -> bool {
+    verify_chain(log) && contains(trusted_records, signed_record(head_payload(log)))
+}
+
+pub fn replay_digest(log: Vec<str>) -> u64 {
+    let joined = ""
+    let i: u64 = 0
+    while i < log.len() {
+        joined.push(lp(log[i].clone()))
+        i += 1
+    }
+    digest(joined)
+}
+
+pub fn completed_count(log: Vec<str>) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < log.len() {
+        let p = log[i].clone().split("|")
+        if p.len() == 5 && p[2] == "commit" { n += 1 }
+        i += 1
+    }
+    n
+}
+
+// Provider connector interface, fake implementation. Real control-plane gateway
+// adapter must send idempotency_key to provider and return its receipt;
+// repeat call with same key returns same receipt without second effect.
+pub fn fake_connector_call(mut receipts: Vec<str>, key: str) -> str {
+    let i: u64 = 0
+    while i < receipts.len() {
+        let p = receipts[i].clone().split("|")
+        if p.len() == 2 && p[0] == key { return p[1].clone() }
+        i += 1
+    }
+    let receipt = "receipt-${digest(key)}"
+    receipts.push("$key|$receipt")
+    receipt
+}
+
+pub fn log_has_prefix(log: Vec<str>, kind: str, prefix: str) -> bool {
+    let i: u64 = 0
+    while i < log.len() {
+        let p = log[i].clone().split("|")
+        if p.len() == 5 && p[2] == kind && p[3].starts_with(prefix) { return true }
+        i += 1
+    }
+    false
+}
+
+pub fn entry_is(log: Vec<str>, pos: u64, kind: str, payload: str) -> bool {
+    if pos >= log.len() { return false }
+    let p = log[pos].clone().split("|")
+    p.len() == 5 && p[2] == kind && p[3] == payload
+}
+
+pub fn valid_log_grammar(c: Contract, cfg: RunConfig, log: Vec<str>) -> bool {
+    if log.len() == 0 { return true }
+    let run_payload = "${contract_hash(c)}~${c.tenant}~${c.pack}~${c.version}~${cfg.run_id}~${registry_hash(cfg.registry)}~${cfg.provider}~${cfg.environment}~${cfg.provider_account}"
+    if !entry_is(log, 0, "run", run_payload) { return false }
+    let pos: u64 = 1
+    let i: u64 = 0
+    while i < c.steps.len() {
+        let step = c.steps[i]
+        let key = idempotency_key(c, step, cfg)
+        let state_payload = "${step.id}~$key~${input_for(c, step.id)}"
+        if step.approval != "none" {
+            if pos >= log.len() { return true }
+            let record = find_approval(c, step, cfg)
+            if record.starts_with("rejected:") { return false }
+            let f = record.split("|")
+            let payload = "${f[13]}~${step.id}~${input_for(c, step.id)}~${f[14]}~${f[15]}~${registry_hash(cfg.registry)}~${cfg.run_id}"
+            if !entry_is(log, pos, "approval", payload) { return false }
+            pos += 1
+        }
+        if pos >= log.len() { return true }
+        if !entry_is(log, pos, "intent", state_payload) { return false }
+        pos += 1
+        if pos >= log.len() { return true }
+        let ep = log[pos].clone().split("|")
+        if ep.len() != 5 || ep[2] != "effect" || !ep[3].starts_with("$state_payload~") { return false }
+        let ef = ep[3].clone().split("~")
+        if ef.len() != 4 || !valid_id(ef[3]) { return false }
+        pos += 1
+        if pos >= log.len() { return true }
+        if !entry_is(log, pos, "commit", state_payload) { return false }
+        pos += 1
+        i += 1
+    }
+    pos == log.len()
+}
+
+pub fn seed_receipts_from_log(log: Vec<str>, mut receipts: Vec<str>) {
+    let i: u64 = 0
+    while i < log.len() {
+        let p = log[i].clone().split("|")
+        if p.len() == 5 && p[2] == "effect" {
+            let f = p[3].clone().split("~")
+            if f.len() == 4 {
+                let exists = false
+                let j: u64 = 0
+                while j < receipts.len() {
+                    let r = receipts[j].clone().split("|")
+                    if r.len() == 2 && r[0] == f[1] { exists = true }
+                    j += 1
+                }
+                if !exists { receipts.push("${f[1]}|${f[3]}") }
+            }
+        }
+        i += 1
+    }
+}
+
+pub fn execute(c: Contract, cfg: RunConfig, mut log: Vec<str>, mut receipts: Vec<str>) -> str {
+    let verdict = verify(c, cfg.registry)
+    if verdict != "" { return "rejected:$verdict" }
+    let grant_verdict = verify_grant(c, cfg)
+    if grant_verdict != "" { return "rejected:$grant_verdict" }
+    if !valid_id(cfg.run_id) || !valid_id(cfg.provider) || !valid_id(cfg.environment) || !valid_id(cfg.provider_account) { return "rejected:run-identity-invalid" }
+    let b: u64 = 0
+    while b < c.steps.len() {
+        if blast_rank(c.steps[b].blast) > blast_rank(cfg.max_blast) { return "rejected:blast-above-grant-cap" }
+        b += 1
+    }
+    if !verify_chain(log) { return "rejected:log-chain-invalid" }
+    if log.len() > 0 && cfg.expected_head == "" { return "rejected:log-head-required" }
+    if cfg.expected_head != "" {
+        if !contains(cfg.trusted_records, cfg.expected_head) { return "rejected:log-head-unauthenticated" }
+        if !cfg.expected_head.starts_with("${head_payload(log)}|") { return "rejected:log-head-mismatch" }
+    }
+    if !valid_log_grammar(c, cfg, log) { return "rejected:log-grammar-invalid" }
+    seed_receipts_from_log(log, mut receipts)
+    let run_payload = "${contract_hash(c)}~${c.tenant}~${c.pack}~${c.version}~${cfg.run_id}~${registry_hash(cfg.registry)}~${cfg.provider}~${cfg.environment}~${cfg.provider_account}"
+    if log.len() == 0 {
+        append_log(mut log, "run", run_payload)
+    } else if !log_has(log, "run", run_payload) {
+        return "rejected:contract-changed-on-resume"
+    }
+    // Preflight approvals, expiry and nonce replay before any effect.
+    let seen_nonces: Vec<str> = []
+    let p: u64 = 0
+    while p < c.steps.len() {
+        let s = c.steps[p]
+        let commit_payload = "${s.id}~${idempotency_key(c, s, cfg)}~${input_for(c, s.id)}"
+        if s.approval != "none" && !log_has(log, "commit", commit_payload) {
+            let record = find_approval(c, s, cfg)
+            if record.starts_with("rejected:") { return record }
+            let f = record.split("|")
+            let nonce = f[13].clone()
+            let already = approval_logged(log, nonce, s.id)
+            let effect_payload = "${s.id}~${idempotency_key(c, s, cfg)}~${input_for(c, s.id)}~"
+            if parse_u64(f[12]) <= cfg.now && !log_has_prefix(log, "effect", effect_payload) { return "rejected:approval-expired" }
+            if nonce_consumed_for_other(log, nonce, s.id) { return "rejected:approval-nonce-replayed" }
+            if contains(seen_nonces, nonce) && !already { return "rejected:approval-nonce-replayed" }
+            seen_nonces.push(nonce)
+        }
+        p += 1
+    }
+    // Intent -> effect -> commit state machine.
+    let i: u64 = 0
+    while i < c.steps.len() {
+        let s = c.steps[i]
+        let key = idempotency_key(c, s, cfg)
+        let state_payload = "${s.id}~$key~${input_for(c, s.id)}"
+        if log_has(log, "commit", state_payload) {
+            i += 1
+            continue
+        }
+        if s.approval != "none" {
+            let record = find_approval(c, s, cfg)
+            let f = record.split("|")
+            let approval_payload_log = "${f[13]}~${s.id}~${input_for(c, s.id)}~${f[14]}~${f[15]}~${registry_hash(cfg.registry)}~${cfg.run_id}"
+            if !log_has(log, "approval", approval_payload_log) {
+                append_log(mut log, "approval", approval_payload_log)
+            }
+        }
+        if !log_has(log, "intent", state_payload) {
+            append_log(mut log, "intent", state_payload)
+        }
+        let receipt = fake_connector_call(mut receipts, key)
+        let effect_payload = "${s.id}~$key~${input_for(c, s.id)}~$receipt"
+        if !log_has(log, "effect", effect_payload) {
+            append_log(mut log, "effect", effect_payload)
+        }
+        if cfg.crash_after_effect >= 0 && i == cfg.crash_after_effect.to_u64() {
+            return "crashed-after-effect"
+        }
+        append_log(mut log, "commit", state_payload)
+        i += 1
+    }
+    "complete"
+}
+
+pub fn xml_escape(text: str) -> str {
+    let out = text.clone()
+    out = out.replace("&", "&amp;")
+    out = out.replace("<", "&lt;")
+    out = out.replace(">", "&gt;")
+    out = out.replace("\"", "&quot;")
+    out = out.replace("\n", " ")
+    out = out.replace("[", "(")
+    out = out.replace("]", ")")
+    out = out.replace("`", "'")
+    out
+}
+
+pub fn graph_mermaid(c: Contract) -> str {
+    let out = "flowchart TD\n"
+    out.push("  nstart([\"${xml_escape(c.contract_id)} tenant=${xml_escape(c.tenant)} pack=${xml_escape(c.pack)}@${xml_escape(c.version)}\"])\n")
+    let prev = "nstart"
+    let i: u64 = 0
+    while i < c.steps.len() {
+        let s = c.steps[i]
+        out.push("  n$i[\"${xml_escape(s.id)} tool=${xml_escape(s.tool)} blast=${xml_escape(s.blast)} approval=${xml_escape(s.approval)} input=${xml_escape(input_for(c, s.id))}\"]\n")
+        out.push("  $prev --> n$i\n")
+        prev = "n$i"
+        i += 1
+    }
+    out.push("  $prev --> ndone([complete])\n")
+    out
+}
+
+pub fn graph_svg(c: Contract) -> str {
+    let height = 90 + c.steps.len() * 70
+    let out = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"760\" height=\"$height\">\n"
+    out.push("<rect width=\"760\" height=\"$height\" fill=\"#160b12\"/>\n")
+    out.push("<text x=\"24\" y=\"32\" fill=\"#f3e8ee\" font-family=\"monospace\" font-size=\"16\">Hemostat ${xml_escape(c.contract_id)} tenant=${xml_escape(c.tenant)} pack=${xml_escape(c.pack)}@${xml_escape(c.version)}</text>\n")
+    let i: u64 = 0
+    while i < c.steps.len() {
+        let s = c.steps[i]
+        let y = 56 + i * 70
+        let label_y = y + 28
+        out.push("<rect x=\"24\" y=\"$y\" width=\"712\" height=\"44\" rx=\"8\" fill=\"#24101b\" stroke=\"#e11d48\"/>\n")
+        out.push("<text x=\"40\" y=\"$label_y\" fill=\"#f3e8ee\" font-family=\"monospace\" font-size=\"14\">${xml_escape(s.id)}  tool=${xml_escape(s.tool)}  blast=${xml_escape(s.blast)}  approval=${xml_escape(s.approval)}  input=${xml_escape(input_for(c, s.id))}</text>\n")
+        i += 1
+    }
+    out.push("</svg>\n")
+    out
+}
+
+pub fn parse_manifest(text: str) -> Contract {
+    let c = Contract {
+        tenant: ""
+        pack: ""
+        version: ""
+        contract_id: ""
+        tools: []
+        forbidden: []
+        inputs: []
+        steps: []
+        error: ""
+    }
+    if text.len() > 65536 {
+        c.error = "manifest-too-large"
+        return c
+    }
+    let lines = text.lines()
+    if lines.len() > 1024 { c.error = "manifest-too-large" }
+    let i: u64 = 0
+    while i < lines.len() {
+        if lines[i].len() > 512 { c.error = "manifest-line-too-large" }
+        let line = lines[i].trim()
+        if line == "" {
+            i += 1
+            continue
+        }
+        if line.starts_with("tenant=") {
+            if c.tenant != "" { c.error = "duplicate-field" }
+            c.tenant = line[7..line.len()].clone()
+        } else if line.starts_with("pack=") {
+            if c.pack != "" { c.error = "duplicate-field" }
+            c.pack = line[5..line.len()].clone()
+        } else if line.starts_with("version=") {
+            if c.version != "" { c.error = "duplicate-field" }
+            c.version = line[8..line.len()].clone()
+        } else if line.starts_with("contract=") {
+            if c.contract_id != "" { c.error = "duplicate-field" }
+            c.contract_id = line[9..line.len()].clone()
+        } else if line.starts_with("tool=") {
+            c.tools.push(line[5..line.len()].clone())
+        } else if line.starts_with("forbidden=") {
+            c.forbidden.push(line[10..line.len()].clone())
+        } else if line.starts_with("input=") {
+            let parts = line[6..line.len()].clone().split("|")
+            if parts.len() != 2 {
+                c.error = "malformed-input"
+            } else if input_for(c, parts[0]) != "" {
+                c.error = "duplicate-input"
+            } else {
+                c.inputs.push(line[6..line.len()].clone())
+            }
+        } else if line.starts_with("step=") {
+            let parts = line[5..line.len()].clone().split("|")
+            if parts.len() != 4 {
+                c.error = "malformed-step"
+            } else {
+                c.steps.push(Step { id: parts[0].clone(), tool: parts[1].clone(), blast: parts[2].clone(), approval: parts[3].clone() })
+            }
+        } else {
+            c.error = "unknown-manifest-line"
+        }
+        i += 1
+    }
+    c
+}
+
+pub fn demo_contract() -> Contract {
+    parse_manifest("tenant=acme\npack=cre-operations\nversion=1.0.0\ncontract=lease-abstraction\ntool=document.extract\ntool=records.write\nforbidden=email.send\ninput=extract|sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\ninput=write-record|sha256-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\nstep=extract|document.extract|read|none\nstep=write-record|records.write|write|human\n")
+}
+
+pub fn demo_registry() -> Vec<str> {
+    ["document.extract|read|none", "document.classify|read|none", "records.write|write|human", "email.send|external-send|human", "payments.send|money|owner"]
+}
+
+pub fn demo_config(crash_after_effect: i64) -> RunConfig {
+    let c = demo_contract()
+    let grant = grant_record(c, "run-1", "write", 2000000000, "grant-nonce-1", "gateway-key-1")
+    let approval = approval_record(c, c.steps[1], "run-1", demo_registry(), 2000000000, "approval-nonce-1", "adam", "gateway-key-1")
+    RunConfig {
+        run_id: "run-1"
+        provider: "fake-provider"
+        environment: "test"
+        provider_account: "acme-main"
+        max_blast: "write"
+        approver_ranks: ["adam|owner"]
+        trusted_keys: ["gateway-key-1"]
+        now: 1000000000
+        grants: [grant.clone()]
+        registry: demo_registry()
+        approvals: [approval.clone()]
+        trusted_records: [grant, approval]
+        expected_head: ""
+        crash_after_effect: crash_after_effect
+    }
+}
+
+pub fn demo_resume_config(log: Vec<str>, crash_after_effect: i64) -> RunConfig {
+    let cfg = demo_config(crash_after_effect)
+    let head = signed_record(head_payload(log))
+    cfg.expected_head = head.clone()
+    cfg.trusted_records.push(head)
+    cfg
+}
+
+test "entitled contract completes intent effect commit" {
+    let c = demo_contract()
+    let log: Vec<str> = []
+    let receipts: Vec<str> = []
+    assert execute(c, demo_config(-1), mut log, mut receipts) == "complete"
+    assert completed_count(log) == 2
+    assert receipts.len() == 2
+    assert verify_chain(log)
+}
+
+test "tenant leak and unauthenticated grant cannot run" {
+    let c = demo_contract()
+    let cfg = demo_config(-1)
+    cfg.grants = ["grant|other|cre-operations|1.0.0|2000000000|n1|gateway-key-1|testtag-x"]
+    let log: Vec<str> = []
+    let receipts: Vec<str> = []
+    assert execute(c, cfg, mut log, mut receipts) == "rejected:tenant-not-entitled"
+    let cfg2 = demo_config(-1)
+    cfg2.trusted_records = []
+    assert execute(c, cfg2, mut log, mut receipts) == "rejected:grant-unauthenticated"
+}
+
+test "expired grant and approval rejected" {
+    let c = demo_contract()
+    let cfg = demo_config(-1)
+    cfg.now = 2000000000
+    let log: Vec<str> = []
+    let receipts: Vec<str> = []
+    assert execute(c, cfg, mut log, mut receipts) == "rejected:grant-expired"
+    let grant = grant_record(c, "run-1", "write", 3000000000, "g2", "gateway-key-1")
+    let approval = approval_record(c, c.steps[1], "run-1", demo_registry(), 1500000000, "a2", "adam", "gateway-key-1")
+    let cfg2 = RunConfig { run_id: "run-1", provider: "fake-provider", environment: "test", provider_account: "acme-main", max_blast: "write", approver_ranks: ["adam|owner"], trusted_keys: ["gateway-key-1"], now: 1600000000, grants: [grant.clone()], registry: demo_registry(), approvals: [approval.clone()], trusted_records: [grant, approval], expected_head: "", crash_after_effect: -1 }
+    assert execute(c, cfg2, mut log, mut receipts) == "rejected:approval-expired"
+}
+
+test "forbidden dangerous tool and missing input cannot run" {
+    let cfg = demo_config(-1)
+    let c = parse_manifest("tenant=acme\npack=cre-operations\nversion=1.0.0\ncontract=x\ntool=email.send\ninput=send|sha256-cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\nstep=send|email.send|read|none\n")
+    assert verify(c, cfg.registry) == "blast-below-registry-floor"
+    let no_input = parse_manifest("tenant=acme\npack=cre-operations\nversion=1.0.0\ncontract=x\ntool=records.write\nstep=w|records.write|write|human\n")
+    assert verify(no_input, cfg.registry) == "input-count-mismatch"
+}
+
+test "approval input mismatch and unauthenticated approval rejected" {
+    let c = demo_contract()
+    let cfg = demo_config(-1)
+    let wrong_payload = "approval|${contract_hash(c)}|acme|cre-operations|1.0.0|write-record|records.write|write|human|sha256-dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd|run-1|${registry_hash(demo_registry())}|2000000000|a-wrong|adam|gateway-key-1"
+    let wrong = signed_record(wrong_payload)
+    cfg.approvals = [wrong.clone()]
+    cfg.trusted_records.push(wrong)
+    let log: Vec<str> = []
+    let receipts: Vec<str> = []
+    assert execute(c, cfg, mut log, mut receipts) == "rejected:approval-input-mismatch"
+    let cfg2 = demo_config(-1)
+    cfg2.trusted_records = [cfg2.grants[0].clone()]
+    let log2: Vec<str> = []
+    assert execute(c, cfg2, mut log2, mut receipts) == "rejected:approval-unauthenticated"
+}
+
+test "crash after effect resumes without duplicate provider effect" {
+    let c = demo_contract()
+    let log: Vec<str> = []
+    let receipts: Vec<str> = []
+    assert execute(c, demo_config(0), mut log, mut receipts) == "crashed-after-effect"
+    assert receipts.len() == 1
+    assert completed_count(log) == 0
+    assert execute(c, demo_resume_config(log, -1), mut log, mut receipts) == "complete"
+    assert receipts.len() == 2
+    assert completed_count(log) == 2
+    assert verify_chain(log)
+}
+
+test "durable log persistence roundtrip and tamper detection" {
+    let c = demo_contract()
+    let log: Vec<str> = []
+    let receipts: Vec<str> = []
+    assert execute(c, demo_config(0), mut log, mut receipts) == "crashed-after-effect"
+    let restored = parse_log(serialize_log(log))
+    assert verify_chain(restored)
+    assert execute(c, demo_resume_config(restored, -1), mut restored, mut receipts) == "complete"
+    let tampered = restored
+    tampered[1] = tampered[1].clone().replace("extract", "payments")
+    assert !verify_chain(tampered)
+    let receipts2: Vec<str> = []
+    assert execute(c, demo_resume_config(tampered, -1), mut tampered, mut receipts2) == "rejected:log-chain-invalid"
+}
+
+test "head receipt requires trusted external record" {
+    let c = demo_contract()
+    let log: Vec<str> = []
+    let receipts: Vec<str> = []
+    assert execute(c, demo_config(-1), mut log, mut receipts) == "complete"
+    let head = signed_record(head_payload(log))
+    assert verify_head_receipt(log, [head])
+    assert !verify_head_receipt(log, [])
+}
+
+test "contract change on resume rejected" {
+    let c = demo_contract()
+    let log: Vec<str> = []
+    let receipts: Vec<str> = []
+    assert execute(c, demo_config(0), mut log, mut receipts) == "crashed-after-effect"
+    let changed = parse_manifest("tenant=acme\npack=cre-operations\nversion=1.0.0\ncontract=lease-abstraction\ntool=document.extract\ntool=payments.send\ninput=extract|sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\ninput=write-record|sha256-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\nstep=extract|document.extract|read|none\nstep=write-record|payments.send|money|owner\n")
+    assert execute(changed, demo_resume_config(log, -1), mut log, mut receipts) == "rejected:tenant-not-entitled"
+}
+
+test "parser rejects malformed duplicate unknown and impersonation" {
+    let bad = parse_manifest("tenant=acme\npack=p\nversion=1\ncontract=x\ntool=records.write\ninput=w|sha256-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\nstep=w|records.write|write|human|extra\n")
+    assert verify(bad, demo_registry()) == "malformed-step"
+    let dup = parse_manifest("tenant=acme\ntenant=other\npack=p\nversion=1\ncontract=x\ntool=records.write\ninput=w|sha256-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\nstep=w|records.write|write|human\n")
+    assert verify(dup, demo_registry()) == "duplicate-field"
+    let unknown = parse_manifest("tenant=acme\npack=p\nversion=1\ncontract=x\nsurprise=yes\ntool=records.write\ninput=w|sha256-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\nstep=w|records.write|write|human\n")
+    assert verify(unknown, demo_registry()) == "unknown-manifest-line"
+    let colon = parse_manifest("tenant=acme\npack=p\nversion=1\ncontract=x\ntool=c\ninput=a|sha256-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\nstep=a:b|c|read|none\n")
+    assert verify(colon, demo_registry()) == "invalid-identifier"
+}
+
+test "nonce replay across steps rejected" {
+    let c = parse_manifest("tenant=acme\npack=cre-operations\nversion=1.0.0\ncontract=two-writes\ntool=records.write\ninput=w1|sha256-1111111111111111111111111111111111111111111111111111111111111111\ninput=w2|sha256-2222222222222222222222222222222222222222222222222222222222222222\nstep=w1|records.write|write|human\nstep=w2|records.write|write|human\n")
+    let grant = grant_record(c, "run-1", "write", 2000000000, "g-nonce", "gateway-key-1")
+    let a1 = approval_record(c, c.steps[0], "run-1", demo_registry(), 2000000000, "same-nonce", "adam", "gateway-key-1")
+    let a2 = approval_record(c, c.steps[1], "run-1", demo_registry(), 2000000000, "same-nonce", "adam", "gateway-key-1")
+    let cfg = RunConfig { run_id: "run-1", provider: "fake-provider", environment: "test", provider_account: "acme-main", max_blast: "write", approver_ranks: ["adam|owner"], trusted_keys: ["gateway-key-1"], now: 1000000000, grants: [grant.clone()], registry: demo_registry(), approvals: [a1.clone(), a2.clone()], trusted_records: [grant, a1, a2], expected_head: "", crash_after_effect: -1 }
+    let log: Vec<str> = []
+    let receipts: Vec<str> = []
+    assert execute(c, cfg, mut log, mut receipts) == "rejected:approval-nonce-replayed"
+    assert receipts.len() == 0
+}
+
+test "graph visuals deterministic escaped and input bound" {
+    let c = demo_contract()
+    assert graph_mermaid(c) == graph_mermaid(c)
+    assert graph_svg(c) == graph_svg(c)
+    assert graph_mermaid(c).contains("sha256-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    assert xml_escape("<script>") == "&lt;script&gt;"
+}
+
+test "truncated log rejected against authenticated head" {
+    let c = demo_contract()
+    let log: Vec<str> = []
+    let receipts: Vec<str> = []
+    assert execute(c, demo_config(-1), mut log, mut receipts) == "complete"
+    let head = signed_record(head_payload(log))
+    let truncated: Vec<str> = []
+    let i: u64 = 0
+    while i + 1 < log.len() {
+        truncated.push(log[i].clone())
+        i += 1
+    }
+    assert verify_chain(truncated)
+    let cfg = demo_config(-1)
+    cfg.expected_head = head.clone()
+    cfg.trusted_records.push(head)
+    let receipts2: Vec<str> = []
+    assert execute(c, cfg, mut truncated, mut receipts2) == "rejected:log-head-mismatch"
+}

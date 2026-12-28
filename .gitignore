@@ -1,0 +1,6 @@
+hemostat-bin
+*.mp4
+*.png
+video/bloodshot-src/
+video/out/
+video/stills/

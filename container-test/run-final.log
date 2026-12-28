@@ -1,0 +1,79 @@
+== identity ==
+uid=10001 gid=10001 groups=10001
+Linux htch-runtime 7.0.0-58-generic #1 SMP PREEMPT_DYNAMIC Thu Dec 17 13:49:52 UTC 2026 x86_64 x86_64 x86_64 GNU/Linux
+== network interfaces (expect loopback only) ==
+Inter-|   Receive                                                |  Transmit
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+    lo:       0       0    0    0    0     0          0         0        0       0    0    0    0     0       0          0
+== blood version ==
+blood 0.0.23 (#304e45c1, store vintage #ce5d0f30)
+exit=0
+== blood check ==
+ok: check
+exit=0
+== blood lint ==
+ok: 0 lint findings
+exit=0
+== blood test ==
+ok listed=0 picked=13 executed=0 passed=13 failed=0 skipped=0 refused=0 cached=13
+exit=0
+== clang version ==
+Ubuntu clang version 23.1.8 (++20261201074025+07d1eed783f3-1~exp1~20261201194036.104)
+Target: x86_64-pc-linux-gnu
+exit=0
+== blood test --engine vm ==
+ok listed=0 picked=13 executed=13 passed=13 failed=0 skipped=0 refused=0
+exit=0
+== blood build (fresh binary) ==
+ok: built hemostat.main -> hemostat-bin-container
+exit=0
+-rwxrwx--- 1 10001 10001 314944 Dec 27 18:54 ./hemostat-bin-container
+719ed5dac4153700c1f7286fc1db8afd102a2ff169ded7a9f0f31781c1c4bb6a  ./hemostat-bin-container
+Warning: using regular magic file `/usr/share/misc/magic'
+file: could not find any valid magic files! (No such file or directory)
+== shipped binary sha256 ==
+8bfc0e27764a08e6845b65e6118e7b6ed7485054e3794fb99aaf8df107af79fb  ./hemostat-bin
+== demo run (fresh binary if built, else shipped) ==
+hemostat demo
+first=crashed-after-effect
+resume=complete
+completed=2
+provider-effects=2
+chain-valid=true
+head-receipt-valid=true
+replay-digest=726229661
+flowchart TD
+  nstart(["lease-abstraction tenant=acme pack=cre-operations@1.0.0"])
+  n0["extract tool=document.extract blast=read approval=none input=sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
+  nstart --> n0
+  n1["write-record tool=records.write blast=write approval=human input=sha256-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]
+  n0 --> n1
+  n1 --> ndone([complete])
+wrote hemostat-graph.svg and hemostat-log.txt
+exit=0
+== outputs ==
+-rw------- 1 10001 10001  879 Dec 27 18:54 hemostat-graph.svg
+-rw------- 1 10001 10001 1704 Dec 27 18:54 hemostat-log.txt
+2b4b71bf0cc7b2eb59aeb8e7aae31de62455ca5d7df92e9c6fb0958c066178e5  hemostat-graph.svg
+a4337a25fbe581392302994733c05702c589d697739486e34d9406f381f32b76  hemostat-log.txt
+--- hemostat-log.txt ---
+0|0|run|122910332~acme~cre-operations~1.0.0~run-1~342699053~fake-provider~test~acme-main|102969879
+1|102969879|intent|extract~acme-fake-provider-test-acme-main-run-1-extract-sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa~sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|329685822
+2|329685822|effect|extract~acme-fake-provider-test-acme-main-run-1-extract-sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa~sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa~receipt-780714916|674753665
+3|674753665|commit|extract~acme-fake-provider-test-acme-main-run-1-extract-sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa~sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|541582784
+4|541582784|approval|approval-nonce-1~write-record~sha256-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb~adam~gateway-key-1~342699053~run-1|172466092
+5|172466092|intent|write-record~acme-fake-provider-test-acme-main-run-1-write-record-sha256-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb~sha256-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb|337458965
+6|337458965|effect|write-record~acme-fake-provider-test-acme-main-run-1-write-record-sha256-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb~sha256-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb~receipt-878636892|63206776
+7|63206776|commit|write-record~acme-fake-provider-test-acme-main-run-1-write-record-sha256-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb~sha256-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb|53772711
+--- hemostat-graph.svg (head) ---
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="230">
+<rect width="760" height="230" fill="#160b12"/>
+<text x="24" y="32" fill="#f3e8ee" font-family="monospace" font-size="16">Hemostat lease-abstraction tenant=acme pack=cre-operations@1.0.0</text>
+<rect x="24" y="56" width="712" height="44" rx="8" fill="#24101b" stroke="#e11d48"/>
+<text x="40" y="84" fill="#f3e8ee" font-family="monospace" font-size="14">extract  tool=document.extract  blast=read  approval=none  input=sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</text>
+<rect x="24" y="126" width="712" heig
+== egress probe (expect failure, no network) ==
+bash: connect: Network is unreachable
+bash: line 1: /dev/tcp/1.1.1.1/443: Network is unreachable
+egress blocked/unreachable as expected
+== done ==
